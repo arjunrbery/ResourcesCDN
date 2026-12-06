@@ -4,7 +4,7 @@
 // @description The most widely used overlay system on r/place.
 // @icon        https://raw.githubusercontent.com/PlaceCharity/Charity/main/app/userscript/assets/icon.png
 // @icon64      https://raw.githubusercontent.com/PlaceCharity/Charity/main/app/userscript/assets/icon64.png
-// @version     0.3.3
+// @version     0.3.4
 // @author      Mikarific, Nagol12344, Big Pickle, Iceman Free, arb_dev
 // @updateURL   https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.user.js
 // @downloadURL https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.user.js
@@ -732,7 +732,9 @@ function draw() {
       if (templateJson && templateJson.templates) {
         for (const template of templateJson.templates) {
           try {
+            ctx.globalAlpha = focusAlpha(template);
             drawTemplate(template, currentSeconds);
+            ctx.globalAlpha = 1;
             updateContactInfo(template, currentSeconds);
           } catch (e) {
             console.error(e);
@@ -826,7 +828,7 @@ let colorMode = 'manual';
 let outlineEnabled = true;
 // Pulse: fades the template layer in and out. Animates the container so hiding the overlay still works.
 const pulseStyle = document.createElement('style');
-pulseStyle.textContent = '@keyframes charity-pulse{0%,100%{opacity:1}50%{opacity:.2}}.charity-overlay-container.charity-pulse{animation:charity-pulse 1.4s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.charity-overlay-container.charity-pulse{animation:none}}';
+pulseStyle.textContent = '@keyframes charity-pulse{0%,100%{opacity:1}50%{opacity:.2}}.charity-overlay-container.charity-pulse{animation:charity-pulse 1.4s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.charity-overlay-container.charity-pulse{animation:none}}.charity-focus-panel{cursor:default!important;width:420px!important}.charity-focus-list{display:flex!important;flex-direction:column!important;gap:8px!important;max-height:45vh!important;overflow-y:auto!important;width:100%!important;padding:0 0 18px!important}.charity-focus-panel .charity-setting-text{margin:8px 0 12px!important}';
 function setPulse(on) {
   if (!pulseStyle.isConnected) document.head.appendChild(pulseStyle);
   canvasContainer.classList.toggle('charity-pulse', on);
@@ -882,10 +884,12 @@ function selectPaletteColor(color) {
 function initAutoColor() {
   let start = null;
   window.addEventListener('pointerdown', e => {
+    if (!e.isTrusted) return;
     // A second finger means pinch zoom, not a pixel selection.
     start = e.isPrimary && e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
   }, true);
   window.addEventListener('pointerup', e => {
+    if (!e.isTrusted) return;
     const from = start;
     start = null;
     if (colorMode !== 'auto') return;
@@ -902,6 +906,359 @@ function initAutoColor() {
     const color = getTemplateColorAt(x, y);
     if (color) selectPaletteColor(color);
   }, true);
+}
+
+// Focus: pick one item of the main template, glide the site's view so it fits, then pulse it briefly.
+let focusTarget = null;
+let focusPulseStart = 0;
+let focusRun = 0;
+const FOCUS_GLIDE_MS = 600;
+const FOCUS_PULSE_MS = 3000;
+function focusAlpha(template) {
+  if (template !== focusTarget || focusPulseStart === 0) return 1;
+  const elapsed = performance.now() - focusPulseStart;
+  if (elapsed >= FOCUS_PULSE_MS) {
+    focusTarget = null;
+    return 1;
+  }
+  return 0.575 + 0.425 * Math.cos(elapsed / 1000 * 2 * Math.PI);
+}
+function getTemplateBox(template) {
+  return {
+    w: template.frameWidth || template.image.width,
+    h: template.frameHeight || template.image.height
+  };
+}
+function getFocusItems() {
+  if (!jsonTemplate) return [];
+  const json = getTemplateCache().get(getUniqueString(jsonTemplate));
+  const nowSeconds = Date.now() / 1000;
+  const items = [];
+  for (const template of json && json.templates || []) {
+    if (!template || !template.image) continue;
+    if (!template.looping && nowSeconds > template.startTimestamp + template.secondsPerFrame * template.frameCount) continue;
+    const box = getTemplateBox(template);
+    if (!box.w || !box.h) continue;
+    items.push({
+      template,
+      name: String(template.name),
+      w: box.w,
+      h: box.h
+    });
+  }
+  return items.sort((a, b) => a.name.localeCompare(b.name, undefined, {
+    numeric: true
+  }));
+}
+function getBoardGeometry() {
+  if (!surface) return null;
+  const rect = surface.element.getBoundingClientRect();
+  let x = rect.x;
+  let y = rect.y;
+  let width = rect.width;
+  let height = rect.height;
+  if (surface.kind === 'image') {
+    const scale = Math.min(width / surface.width, height / surface.height);
+    x += (width - surface.width * scale) / 2;
+    y += (height - surface.height * scale) / 2;
+    width = surface.width * scale;
+    height = surface.height * scale;
+  }
+  return {
+    left: x,
+    top: y,
+    k: width / surface.width
+  };
+}
+function getFocusArea() {
+  const bar = findLudwigBottomBar();
+  const bottom = bar ? Math.max(bar.getBoundingClientRect().top - 8, 100) : window.innerHeight;
+  return {
+    left: 0,
+    top: 0,
+    right: window.innerWidth,
+    bottom
+  };
+}
+function findZoomElement() {
+  const content = document.querySelector('[data-zoom-content]');
+  for (let el = content && content.parentElement; el && el !== document.body; el = el.parentElement) {
+    const t = getComputedStyle(el).transform;
+    if (t && t !== 'none') return el;
+  }
+  return null;
+}
+function pickGesturePoint(center) {
+  const board = document.querySelector('[data-zoom-content] canvas');
+  const viewport = board && board.closest('[tabindex]');
+  if (!viewport) return null;
+  for (const [dx, dy] of [[0, 0], [80, 0], [-80, 0], [0, 80], [0, -80]]) {
+    const x = center.x + dx;
+    const y = center.y + dy;
+    const target = document.elementFromPoint(x, y);
+    if (target && viewport.contains(target)) return {
+      x,
+      y,
+      target
+    };
+  }
+  return null;
+}
+function simulateWheel(target, x, y, deltaY) {
+  target.dispatchEvent(new WheelEvent('wheel', {
+    clientX: x,
+    clientY: y,
+    deltaY,
+    deltaMode: 0,
+    bubbles: true,
+    cancelable: true,
+    composed: true
+  }));
+}
+function simulateDrag(target, x, y, dx, dy) {
+  const fire = (type, px, py, buttons) => {
+    target.dispatchEvent(new PointerEvent('pointer' + type, {
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+      clientX: px,
+      clientY: py,
+      button: type === 'move' ? -1 : 0,
+      buttons,
+      bubbles: true,
+      cancelable: true,
+      composed: true
+    }));
+    target.dispatchEvent(new MouseEvent('mouse' + type, {
+      clientX: px,
+      clientY: py,
+      button: 0,
+      buttons,
+      bubbles: true,
+      cancelable: true,
+      composed: true
+    }));
+  };
+  fire('down', x, y, 1);
+  const steps = 4;
+  for (let i = 1; i <= steps; i++) fire('move', x + dx * i / steps, y + dy * i / steps, 1);
+  fire('up', x + dx, y + dy, 0);
+}
+const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+const easeInOut = t => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+// Moves the view with simulated wheel and drag input, correcting from what is actually measured each frame.
+async function glideSimulated(run, plan) {
+  const point = pickGesturePoint(plan.center);
+  const geo0 = getBoardGeometry();
+  if (!point || !geo0) return 'unsupported';
+  const start = {
+    k: geo0.k,
+    x: geo0.left + plan.cx * geo0.k,
+    y: geo0.top + plan.cy * geo0.k
+  };
+  const t0 = performance.now();
+  let gain = 0;
+  let minStep = Infinity;
+  let lastK = null;
+  let lastDelta = 0;
+  let lastPan = null;
+  let zoomMisses = 0;
+  let panMisses = 0;
+  let worked = false;
+  while (true) {
+    await nextFrame();
+    if (run !== focusRun) return 'cancelled';
+    const elapsed = performance.now() - t0;
+    const e = easeInOut(Math.min(1, elapsed / FOCUS_GLIDE_MS));
+    const geo = getBoardGeometry();
+    if (!geo) return 'unsupported';
+    const cur = {
+      x: geo.left + plan.cx * geo.k,
+      y: geo.top + plan.cy * geo.k
+    };
+    if (lastDelta !== 0 && lastK) {
+      const change = Math.log(geo.k / lastK);
+      if (Math.abs(change) > 1e-4) {
+        gain = change / lastDelta;
+        minStep = Math.min(minStep, Math.abs(change));
+        zoomMisses = 0;
+        worked = true;
+      } else if (++zoomMisses >= 4) return 'unsupported';
+    }
+    if (lastPan) {
+      const moved = Math.hypot(cur.x - lastPan.x, cur.y - lastPan.y);
+      if (moved < Math.hypot(lastPan.ex, lastPan.ey) * 0.2) {
+        if (++panMisses >= 4) return 'unsupported';
+      } else {
+        panMisses = 0;
+        worked = true;
+      }
+    }
+    const kd = start.k * Math.pow(plan.kTarget / start.k, e);
+    const xd = start.x + (plan.center.x - start.x) * e;
+    const yd = start.y + (plan.center.y - start.y) * e;
+    const needZoom = Math.log(kd / geo.k);
+    const errX = xd - cur.x;
+    const errY = yd - cur.y;
+    const settled = Math.abs(needZoom) < 0.01 && Math.hypot(errX, errY) < 1.5;
+    if (elapsed >= FOCUS_GLIDE_MS && settled) return 'ok';
+    if (elapsed >= FOCUS_GLIDE_MS + 1500) return worked ? 'ok' : 'unsupported';
+    lastDelta = 0;
+    lastPan = null;
+    lastK = geo.k;
+    if (Math.abs(needZoom) > Math.max(0.004, Number.isFinite(minStep) ? minStep * 0.5 : 0)) {
+      let dy = gain ? needZoom / gain : needZoom > 0 ? -40 : 40;
+      dy = Math.max(-400, Math.min(400, dy));
+      if (Math.abs(dy) < 1) dy = dy < 0 ? -1 : 1;
+      simulateWheel(point.target, cur.x, cur.y, dy);
+      lastDelta = dy;
+    }
+    if (Math.hypot(errX, errY) > 0.5) {
+      simulateDrag(point.target, point.x, point.y, errX, errY);
+      lastPan = {
+        x: cur.x,
+        y: cur.y,
+        ex: errX,
+        ey: errY
+      };
+    }
+  }
+}
+// Fallback: write the view's transform ourselves. The page may not know about it until the next scroll or drag.
+async function glideDirect(run, plan) {
+  const el = findZoomElement();
+  const geo0 = getBoardGeometry();
+  if (!el || !geo0) return 'unsupported';
+  const m0 = new DOMMatrix(getComputedStyle(el).transform);
+  const e0 = el.getBoundingClientRect();
+  const origin = {
+    x: e0.left - m0.e,
+    y: e0.top - m0.f
+  };
+  const q0 = {
+    x: (geo0.left - e0.left) / m0.a,
+    y: (geo0.top - e0.top) / m0.a
+  };
+  const start = {
+    k: geo0.k,
+    x: geo0.left + plan.cx * geo0.k,
+    y: geo0.top + plan.cy * geo0.k
+  };
+  const t0 = performance.now();
+  while (true) {
+    await nextFrame();
+    if (run !== focusRun) return 'cancelled';
+    const e = easeInOut(Math.min(1, (performance.now() - t0) / FOCUS_GLIDE_MS));
+    const kd = start.k * Math.pow(plan.kTarget / start.k, e);
+    const left = start.x + (plan.center.x - start.x) * e - plan.cx * kd;
+    const top = start.y + (plan.center.y - start.y) * e - plan.cy * kd;
+    const s = m0.a * kd / geo0.k;
+    el.style.transform = `matrix(${s}, 0, 0, ${s}, ${left - origin.x - s * q0.x}, ${top - origin.y - s * q0.y})`;
+    if (e >= 1) return 'ok';
+  }
+}
+async function focusOnTemplate(template) {
+  const run = ++focusRun;
+  focusTarget = template;
+  focusPulseStart = 0;
+  const box = getTemplateBox(template);
+  const area = getFocusArea();
+  // 10% buffer: the item fills 90% of the limiting side of the free area.
+  const plan = {
+    kTarget: Math.min(0.9 * (area.right - area.left) / box.w, 0.9 * (area.bottom - area.top) / box.h),
+    cx: template.x + box.w / 2,
+    cy: template.y + box.h / 2,
+    center: {
+      x: (area.left + area.right) / 2,
+      y: (area.top + area.bottom) / 2
+    }
+  };
+  let result = await glideSimulated(run, plan);
+  if (result === 'unsupported') {
+    console.log('[Charity] focus: the page ignored simulated input, setting the view directly');
+    result = await glideDirect(run, plan);
+  } else if (result === 'ok') {
+    console.log('[Charity] focus: moved the view with simulated input');
+  }
+  if (run === focusRun && result === 'ok') focusPulseStart = performance.now();else if (run === focusRun) focusTarget = null;
+}
+let focusPanel = null;
+let focusSearch = null;
+let focusList = null;
+function renderFocusList() {
+  if (!focusList) return;
+  const all = getFocusItems();
+  const query = focusSearch.value.trim().toLowerCase();
+  const items = all.filter(item => !query || item.name.toLowerCase().includes(query));
+  focusList.textContent = '';
+  if (items.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'charity-panel-text';
+    empty.textContent = all.length ? 'No matches' : 'No template items loaded yet';
+    focusList.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const button = document.createElement('button');
+    button.className = 'charity-setting-button';
+    button.textContent = item.name;
+    button.title = `${item.w}x${item.h} at ${item.template.x}, ${item.template.y}`;
+    button.addEventListener('click', () => {
+      focusPanel.hide();
+      void focusOnTemplate(item.template);
+    });
+    focusList.appendChild(button);
+  }
+}
+async function openFocusPanel() {
+  if (!pulseStyle.isConnected) document.head.appendChild(pulseStyle);
+  if (!focusPanel) {
+    const closeIcon = await close;
+    if (!focusPanel) {
+      const panel = ui.getPanel({
+        className: 'charity-panel',
+        shadow: false,
+        theme: 'dark'
+      });
+      panel.body.classList.add('charity-outdated-panel', 'charity-focus-panel');
+      const header = document.createElement('div');
+      header.className = 'charity-panel-header';
+      const title = document.createElement('h2');
+      title.textContent = 'Focus on item';
+      const closeButton = document.createElement('div');
+      closeButton.className = 'charity-panel-close';
+      const closeImage = document.createElement('img');
+      closeImage.src = closeIcon;
+      closeButton.appendChild(closeImage);
+      closeButton.addEventListener('click', () => panel.hide());
+      header.append(title, closeButton);
+      const body = document.createElement('div');
+      body.className = 'charity-panel-body';
+      focusSearch = document.createElement('input');
+      focusSearch.type = 'text';
+      focusSearch.className = 'charity-setting-text';
+      focusSearch.placeholder = 'Search items...';
+      focusSearch.addEventListener('input', renderFocusList);
+      // Typing must not trigger the overlay's keyboard shortcuts or the site's.
+      for (const type of ['keydown', 'keyup', 'keypress']) {
+        focusSearch.addEventListener(type, e => {
+          e.stopPropagation();
+          if (type === 'keydown' && e.key === 'Escape') panel.hide();
+        });
+      }
+      focusList = document.createElement('div');
+      focusList.className = 'charity-focus-list';
+      body.append(focusSearch, focusList);
+      panel.body.append(header, body);
+      focusPanel = panel;
+    }
+  }
+  focusSearch.value = '';
+  renderFocusList();
+  focusPanel.show();
+  document.body.appendChild(focusPanel.host);
+  centerNotice(focusPanel);
+  focusSearch.focus();
 }
 
 var _tmpl$$3 = /*#__PURE__*/web.template(`<div class=charity-panel-body><div class=charity-panel-body-setting-header><h2>Show Overlay</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Increase Dot Size</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Decrease Dot Size</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Contact Info</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Open Settings</h2><button class=charity-setting-keybind>`);
@@ -1240,6 +1597,7 @@ async function init$3() {
   }
   web.render(ContactPanel, contactPanel.body);
   document.documentElement.addEventListener('mousemove', e => {
+    if (!e.isTrusted) return;
     updateContactPosition(e);
   });
 }
@@ -1465,6 +1823,7 @@ var _tmpl$$1 = /*#__PURE__*/web.template(`<img>`),
   _tmpl$6 = /*#__PURE__*/web.template(`<div class=charity-panel-body><button class=charity-setting-button><img>Keybinds...</button><div class=charity-panel-body-setting-header><h2>Show Overlay</h2><input type=checkbox class=charity-setting-toggle></div><div class=charity-panel-body-setting-header><h2>Dot Size</h2><h2></h2></div><input class=charity-setting-range type=range min=0 max=6 step=1><div class=charity-panel-body-setting-header><h2>Contact Info</h2><input type=checkbox class=charity-setting-toggle></div><div class=charity-panel-body-setting-header><h2>Check For Updates</h2><input type=checkbox class=charity-setting-toggle></div><div class=charity-panel-body-setting-header><h2>Pixel Alert</h2><input type=checkbox class=charity-setting-toggle>`),
   _tmpl$7 = /*#__PURE__*/web.template(`<div class=charity-settings-container><div><h2></h2><div class=charity-panel-close><img></div></div><div class=charity-panel-footer><div class=charity-panel-footer-credits><span>Made&nbsp;with&nbsp;❤️&nbsp;by</span><ul><li><span>Mikarific&nbsp;from&nbsp;</span><a href=https://pride.place/ target=_blank><img>&nbsp;<span>r/PlacePride</span></a>.</li><li><span>April&nbsp;&&nbsp;Endu&nbsp;from&nbsp;</span><a href=https://osu.place/ target=_blank><img>&nbsp;<span>r/osuplace</span></a>.</li></ul></div><div class=charity-panel-footer-branding><div><img></div><a href=https://discord.gg/anBdazHcrH target=_blank><img></a><a href=https://github.com/PlaceCharity/Charity target=_blank><img>`);
 const _tmplColorHelp = /*#__PURE__*/web.template(`<div class=charity-panel-body-setting-header><h2>Color Help</h2><select class=charity-setting-text style=width:auto><option value=manual>Manual</option><option value=identify>Identify color</option><option value=auto>Auto select`);
+const _tmplFocus = /*#__PURE__*/web.template(`<button class=charity-setting-button style=margin-top:8px>Focus on item...`);
 const _tmplOutline = /*#__PURE__*/web.template(`<div class=charity-panel-body-setting-header><h2>Selected Outline</h2><input type=checkbox class=charity-setting-toggle>`);
 const _tmplPulse = /*#__PURE__*/web.template(`<div class=charity-panel-body-setting-header><h2>Pulse Template</h2><input type=checkbox class=charity-setting-toggle>`);
 if (!windowIsEmbedded()) {
@@ -1736,6 +2095,14 @@ async function init$1() {
             };
             web.effect(() => toggle.checked = pulse());
             return row;
+          })(), _el$17);
+          web.insert(_el$9, (() => {
+            const button = _tmplFocus();
+            button.addEventListener('click', () => {
+              closeSettings();
+              void openFocusPanel();
+            });
+            return button;
           })(), _el$17);
           web.insert(_el$9, web.createComponent(solidJs.Show, {
             get when() {
