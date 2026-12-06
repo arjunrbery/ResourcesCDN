@@ -4,7 +4,7 @@
 // @description The most widely used overlay system on r/place.
 // @icon        https://raw.githubusercontent.com/PlaceCharity/Charity/291f4038372ca8427a3e35dbd510c46c12ea4ce7/app/userscript/assets/icon.png
 // @icon64      https://raw.githubusercontent.com/PlaceCharity/Charity/291f4038372ca8427a3e35dbd510c46c12ea4ce7/app/userscript/assets/icon64.png
-// @version     0.3.1
+// @version     0.3.2
 // @author      Mikarific, Nagol12344, Big Pickle, Iceman Free, arb_dev
 // @updateURL   https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.pinned.user.js
 // @downloadURL https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.pinned.user.js
@@ -1965,6 +1965,50 @@ async function init() {
 }
 web.delegateEvents(["click"]);
 
+async function showNoTemplateNotice() {
+  const closeIcon = await close;
+  const panel = ui.getPanel({
+    className: 'charity-panel',
+    shadow: false,
+    theme: 'dark'
+  });
+  panel.setMovable(true);
+  panel.body.classList.add('charity-outdated-panel', 'charity-no-template-panel');
+  const header = document.createElement('div');
+  header.className = 'charity-panel-header';
+  const title = document.createElement('h2');
+  title.textContent = 'No template loaded';
+  const closeButton = document.createElement('div');
+  closeButton.className = 'charity-panel-close';
+  const closeImage = document.createElement('img');
+  closeImage.src = closeIcon;
+  closeButton.appendChild(closeImage);
+  const text = document.createElement('p');
+  text.className = 'charity-panel-text';
+  text.textContent = 'You entered the canvas without a template, so there is no overlay to show. Open the canvas from a template link that includes the charity parameter.';
+  header.append(title, closeButton, text);
+  const footer = document.createElement('div');
+  footer.className = 'charity-panel-footer';
+  const footerRow = document.createElement('div');
+  footerRow.className = 'charity-panel-footer-outdated';
+  const dismissButton = document.createElement('button');
+  dismissButton.textContent = 'Dismiss';
+  footerRow.appendChild(dismissButton);
+  footer.appendChild(footerRow);
+  panel.body.append(header, footer);
+  const dismiss = () => panel.hide();
+  closeButton.addEventListener('click', dismiss);
+  dismissButton.addEventListener('click', dismiss);
+  panel.show();
+  document.body.appendChild(panel.host);
+  panel.wrapper.style.inset = `0px auto auto 0px`;
+  const {
+    width,
+    height
+  } = panel.body.getBoundingClientRect();
+  panel.wrapper.style.inset = `${window.innerHeight / 2 - height / 2}px auto auto ${window.innerWidth / 2 - width / 2}px`;
+}
+
 if (asyncAddStyleSupport()) {
   GM.addStyle(css_248z);
 } else {
@@ -1977,6 +2021,8 @@ if (asyncAddStyleSupport()) {
     GM.deleteValue('openSettings');
     GM.deleteValue('canvasFound');
     GM.setValue('jsonTemplate', (_utils$findJSONTempla = findJSONTemplateInURL(window.location)) != null ? _utils$findJSONTempla : '');
+    // No ?charity= (or #charity=) parameter: tell the user instead of silently showing nothing.
+    if (!findJSONTemplateInURL(window.location)) void showNoTemplateNotice();
   }
   init$2();
   initAutoColor();
