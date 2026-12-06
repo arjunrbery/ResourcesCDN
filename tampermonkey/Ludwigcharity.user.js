@@ -4,12 +4,12 @@
 // @description The most widely used overlay system on r/place.
 // @icon        https://raw.githubusercontent.com/PlaceCharity/Charity/main/app/userscript/assets/icon.png
 // @icon64      https://raw.githubusercontent.com/PlaceCharity/Charity/main/app/userscript/assets/icon64.png
-// @version     0.3.2
+// @version     0.3.3
 // @author      Mikarific, Nagol12344, Big Pickle, Iceman Free, arb_dev
 // @updateURL   https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.user.js
 // @downloadURL https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.user.js
-// @match       https://fast.ludwig.gg/place*
-// @match       https://*.fast-preview.ludwig.gg/place*
+// @match       https://fast.ludwig.gg/*
+// @match       https://*.fast-preview.ludwig.gg/*
 // @run-at      document-idle
 // @connect     *
 // @allFrames   true
@@ -1965,13 +1965,30 @@ async function init() {
 }
 web.delegateEvents(["click"]);
 
+let noticePanel = null;
+function centerNotice(panel) {
+  panel.wrapper.style.inset = `0px auto auto 0px`;
+  const {
+    width,
+    height
+  } = panel.body.getBoundingClientRect();
+  panel.wrapper.style.inset = `${window.innerHeight / 2 - height / 2}px auto auto ${window.innerWidth / 2 - width / 2}px`;
+}
 async function showNoTemplateNotice() {
+  if (noticePanel) {
+    noticePanel.show();
+    document.body.appendChild(noticePanel.host);
+    centerNotice(noticePanel);
+    return;
+  }
   const closeIcon = await close;
+  if (noticePanel) return;
   const panel = ui.getPanel({
     className: 'charity-panel',
     shadow: false,
     theme: 'dark'
   });
+  noticePanel = panel;
   panel.setMovable(true);
   panel.body.classList.add('charity-outdated-panel', 'charity-no-template-panel');
   const header = document.createElement('div');
@@ -2001,28 +2018,24 @@ async function showNoTemplateNotice() {
   dismissButton.addEventListener('click', dismiss);
   panel.show();
   document.body.appendChild(panel.host);
-  panel.wrapper.style.inset = `0px auto auto 0px`;
-  const {
-    width,
-    height
-  } = panel.body.getBoundingClientRect();
-  panel.wrapper.style.inset = `${window.innerHeight / 2 - height / 2}px auto auto ${window.innerWidth / 2 - width / 2}px`;
+  centerNotice(panel);
 }
 
-if (asyncAddStyleSupport()) {
-  GM.addStyle(css_248z);
-} else {
-  GM_addStyle(css_248z);
+function addBaseStyle() {
+  if (asyncAddStyleSupport()) {
+    GM.addStyle(css_248z);
+  } else {
+    GM_addStyle(css_248z);
+  }
 }
-(async () => {
+async function startApp() {
+  addBaseStyle();
   // Reset GM values from top window
   if (!windowIsEmbedded()) {
     var _utils$findJSONTempla;
     GM.deleteValue('openSettings');
     GM.deleteValue('canvasFound');
     GM.setValue('jsonTemplate', (_utils$findJSONTempla = findJSONTemplateInURL(window.location)) != null ? _utils$findJSONTempla : '');
-    // No ?charity= (or #charity=) parameter: tell the user instead of silently showing nothing.
-    if (!findJSONTemplateInURL(window.location)) void showNoTemplateNotice();
   }
   init$2();
   initAutoColor();
@@ -2031,6 +2044,27 @@ if (asyncAddStyleSupport()) {
   await init$1();
   await init$3();
   await init();
-})();
+}
+
+// The site is a single-page app: "Open canvas" changes the URL without reloading, so a page-load
+// match on /place never fires. Run on the whole site and watch for arriving on /place instead.
+let appStarted = false;
+let wasOnPlace = false;
+function checkPage() {
+  const onPlace = window.location.pathname.startsWith('/place');
+  if (onPlace && !wasOnPlace) {
+    if (!appStarted) {
+      appStarted = true;
+      startApp();
+    }
+    // No ?charity= (or #charity=) parameter: tell the user instead of silently showing nothing.
+    if (!windowIsEmbedded() && !findJSONTemplateInURL(window.location)) void showNoTemplateNotice();
+  } else if (!onPlace && wasOnPlace && noticePanel) {
+    noticePanel.hide();
+  }
+  wasOnPlace = onPlace;
+}
+checkPage();
+setInterval(checkPage, 500);
 
 })(VM.solid, VM.solid.web, VM, VM.shortcut);
