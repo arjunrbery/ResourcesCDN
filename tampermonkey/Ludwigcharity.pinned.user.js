@@ -4,7 +4,7 @@
 // @description The most widely used overlay system on r/place.
 // @icon        https://raw.githubusercontent.com/PlaceCharity/Charity/291f4038372ca8427a3e35dbd510c46c12ea4ce7/app/userscript/assets/icon.png
 // @icon64      https://raw.githubusercontent.com/PlaceCharity/Charity/291f4038372ca8427a3e35dbd510c46c12ea4ce7/app/userscript/assets/icon64.png
-// @version     0.3.5
+// @version     0.3.6
 // @author      Mikarific, Nagol12344, Big Pickle, Iceman Free, arb_dev
 // @updateURL   https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.pinned.user.js
 // @downloadURL https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.pinned.user.js
@@ -831,7 +831,7 @@ let colorMode = 'manual';
 let outlineEnabled = true;
 // Pulse: fades the template layer in and out. Animates the container so hiding the overlay still works.
 const pulseStyle = document.createElement('style');
-pulseStyle.textContent = '@keyframes charity-pulse{0%,100%{opacity:1}50%{opacity:.2}}.charity-overlay-container.charity-pulse{animation:charity-pulse 1.4s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.charity-overlay-container.charity-pulse{animation:none}}.charity-focus-panel{cursor:default!important;width:420px!important}.charity-focus-list{display:flex!important;flex-direction:column!important;gap:8px!important;max-height:45vh!important;overflow-y:auto!important;width:100%!important;padding:0 0 18px!important}.charity-focus-panel .charity-setting-text{margin:8px 0 12px!important}.charity-toast{position:fixed;top:72px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:10px;padding:10px 14px;background:#fff;color:#000;border:3px solid #000;box-shadow:6px 6px 0 rgba(0,0,0,.75);font:600 16px/22px ui-sans-serif,system-ui,sans-serif;max-width:90vw}.charity-toast-swatch{width:22px;height:22px;border:2px solid #000;flex:none}.charity-toast-close{border:2px solid #000;background:#d4d7d9;font:600 14px/1 ui-sans-serif,system-ui,sans-serif;padding:3px 8px;cursor:pointer}.charity-spinner{width:18px;height:18px;border:3px solid #000;border-top-color:transparent;border-radius:50%;flex:none;animation:charity-spin .8s linear infinite}@keyframes charity-spin{to{transform:rotate(360deg)}}';
+pulseStyle.textContent = '@keyframes charity-pulse{0%,100%{opacity:1}50%{opacity:.2}}.charity-overlay-container.charity-pulse{animation:charity-pulse 1.4s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.charity-overlay-container.charity-pulse{animation:none}}.charity-focus-panel{cursor:default!important;width:420px!important}.charity-focus-list{display:flex!important;flex-direction:column!important;gap:8px!important;max-height:45vh!important;overflow-y:auto!important;width:100%!important;padding:0 0 18px!important}.charity-focus-panel .charity-setting-text{margin:8px 0 12px!important}.charity-toast{position:fixed;top:72px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:10px;padding:10px 14px;background:#fff;color:#000;border:3px solid #000;box-shadow:6px 6px 0 rgba(0,0,0,.75);font:600 16px/22px ui-sans-serif,system-ui,sans-serif;max-width:90vw}.charity-toast-swatch{width:22px;height:22px;border:2px solid #000;flex:none}.charity-toast-close{border:2px solid #000;background:#d4d7d9;font:600 14px/1 ui-sans-serif,system-ui,sans-serif;padding:3px 8px;cursor:pointer}.charity-spinner{width:18px;height:18px;border:3px solid #000;border-top-color:transparent;border-radius:50%;flex:none;animation:charity-spin .8s linear infinite}@keyframes charity-spin{to{transform:rotate(360deg)}}.charity-focus-list .charity-setting-button.charity-focus-item{flex-direction:column!important;align-items:stretch!important;gap:6px!important;padding:9px 13px!important;text-align:left!important}.charity-progress{display:flex;align-items:center;gap:8px;width:100%}.charity-progress-track{flex:1;height:10px;background:#fff;border:2px solid #000;box-sizing:content-box}.charity-progress-fill{height:100%;width:0;background:#00cc78}.charity-progress-text{font-size:13px;min-width:42px;text-align:right}';
 function setPulse(on) {
   if (!pulseStyle.isConnected) document.head.appendChild(pulseStyle);
   canvasContainer.classList.toggle('charity-pulse', on);
@@ -1193,12 +1193,148 @@ async function focusOnTemplate(template) {
 let focusPanel = null;
 let focusSearch = null;
 let focusList = null;
+let focusBars = new Map();
+let focusProgressTimer = 0;
+let focusProgressBusy = false;
+let boardCache = null;
+function hasAnyPixel(imageData) {
+  const data = imageData.data;
+  for (let i = 3; i < data.length; i += 4 * 997) if (data[i] > 0) return true;
+  return false;
+}
+// Reads the live board colors: the real canvas first, then the site's snapshot image, then a direct download of it.
+async function readBoardPixels() {
+  if (!surface) return null;
+  const w = surface.width;
+  const h = surface.height;
+  // A canvas that has drawn a cross-origin image can never be read again, so every attempt gets a fresh one.
+  const freshContext = () => {
+    const scratch = document.createElement('canvas');
+    scratch.width = w;
+    scratch.height = h;
+    return scratch.getContext('2d', {
+      willReadFrequently: true
+    });
+  };
+  const sources = [];
+  if (selectedCanvas && selectedCanvas.isConnected && selectedCanvas.width === w && selectedCanvas.height === h) sources.push(selectedCanvas);
+  if (surface.kind === 'image' && surface.element.complete) sources.push(surface.element);
+  for (const source of sources) {
+    try {
+      const scratchCtx = freshContext();
+      scratchCtx.drawImage(source, 0, 0, w, h);
+      const data = scratchCtx.getImageData(0, 0, w, h);
+      if (hasAnyPixel(data)) return data;
+    } catch (e) {
+      // Unreadable (for example a cross-origin image); try the next source.
+    }
+  }
+  if (surface.kind === 'image') {
+    try {
+      const url = surface.element.currentSrc || surface.element.src;
+      if (url) {
+        const response = await fetch({
+          method: 'GET',
+          url,
+          responseType: 'blob'
+        });
+        if (response.response instanceof Blob) {
+          const bitmap = await createImageBitmap(response.response);
+          const scratchCtx = freshContext();
+          scratchCtx.drawImage(bitmap, 0, 0, w, h);
+          const data = scratchCtx.getImageData(0, 0, w, h);
+          if (hasAnyPixel(data)) return data;
+        }
+      }
+    } catch (e) {
+      // Fall through: progress is shown as n/a.
+    }
+  }
+  return null;
+}
+// For each item: how many of its visible pixels already match the board.
+function computeFocusProgress(items, board) {
+  const result = new Map();
+  const nowSeconds = Date.now() / 1000;
+  for (const item of items) {
+    const t = item.template;
+    const image = t.image;
+    const frame = getCurrentFrameIndex(t, nowSeconds) || 0;
+    const columns = Math.max(1, Math.round(image.width / item.w));
+    const ox = frame % columns * item.w;
+    const oy = Math.floor(frame / columns) * item.h;
+    let total = 0;
+    let done = 0;
+    for (let dy = 0; dy < item.h; dy++) {
+      const sy = oy + dy;
+      if (sy >= image.height) break;
+      const by = t.y + dy;
+      for (let dx = 0; dx < item.w; dx++) {
+        const sx = ox + dx;
+        if (sx >= image.width) break;
+        const i = (sy * image.width + sx) * 4;
+        if (image.data[i + 3] <= 127) continue;
+        total++;
+        const bx = t.x + dx;
+        if (bx < 0 || by < 0 || bx >= board.width || by >= board.height) continue;
+        const j = (by * board.width + bx) * 4;
+        const dr = image.data[i] - board.data[j];
+        const dg = image.data[i + 1] - board.data[j + 1];
+        const db = image.data[i + 2] - board.data[j + 2];
+        if (dr * dr + dg * dg + db * db <= 48) done++;
+      }
+    }
+    result.set(t, {
+      done,
+      total
+    });
+  }
+  return result;
+}
+async function updateFocusProgress() {
+  if (focusProgressBusy || focusBars.size === 0) return;
+  focusProgressBusy = true;
+  try {
+    const now = performance.now();
+    if (!boardCache || now - boardCache.time > 1000) {
+      boardCache = {
+        time: now,
+        data: await readBoardPixels()
+      };
+    }
+    const board = boardCache.data;
+    const progress = board ? computeFocusProgress(Array.from(focusBars.values(), bar => bar.item), board) : null;
+    for (const [template, bar] of focusBars) {
+      const entry = progress && progress.get(template);
+      if (!entry || entry.total === 0) {
+        bar.fill.style.width = '0%';
+        bar.text.textContent = 'n/a';
+        bar.button.title = board ? bar.baseTitle : 'Could not read the canvas colors';
+        continue;
+      }
+      const percent = entry.done === entry.total ? 100 : Math.floor(entry.done / entry.total * 100);
+      bar.fill.style.width = percent + '%';
+      bar.text.textContent = percent + '%';
+      bar.button.title = `${bar.baseTitle} - ${entry.done} of ${entry.total} pixels placed`;
+    }
+  } finally {
+    focusProgressBusy = false;
+  }
+}
+function closeFocusPanel() {
+  if (focusProgressTimer) {
+    clearInterval(focusProgressTimer);
+    focusProgressTimer = 0;
+  }
+  if (focusPanel) focusPanel.hide();
+}
 function renderFocusList() {
   if (!focusList) return;
   const all = getFocusItems();
   const query = focusSearch.value.trim().toLowerCase();
   const items = all.filter(item => !query || item.name.toLowerCase().includes(query));
   focusList.textContent = '';
+  focusBars = new Map();
   if (items.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'charity-panel-text';
@@ -1208,15 +1344,37 @@ function renderFocusList() {
   }
   for (const item of items) {
     const button = document.createElement('button');
-    button.className = 'charity-setting-button';
-    button.textContent = item.name;
-    button.title = `${item.w}x${item.h} at ${item.template.x}, ${item.template.y}`;
+    button.className = 'charity-setting-button charity-focus-item';
+    const name = document.createElement('span');
+    name.textContent = item.name;
+    const progress = document.createElement('div');
+    progress.className = 'charity-progress';
+    const track = document.createElement('div');
+    track.className = 'charity-progress-track';
+    const fill = document.createElement('div');
+    fill.className = 'charity-progress-fill';
+    track.appendChild(fill);
+    const text = document.createElement('span');
+    text.className = 'charity-progress-text';
+    text.textContent = '...';
+    progress.append(track, text);
+    button.append(name, progress);
+    const baseTitle = `${item.w}x${item.h} at ${item.template.x}, ${item.template.y}`;
+    button.title = baseTitle;
     button.addEventListener('click', () => {
-      focusPanel.hide();
+      closeFocusPanel();
       void focusOnTemplate(item.template);
     });
     focusList.appendChild(button);
+    focusBars.set(item.template, {
+      item,
+      button,
+      fill,
+      text,
+      baseTitle
+    });
   }
+  void updateFocusProgress();
 }
 async function openFocusPanel() {
   if (!pulseStyle.isConnected) document.head.appendChild(pulseStyle);
@@ -1237,8 +1395,9 @@ async function openFocusPanel() {
       closeButton.className = 'charity-panel-close';
       const closeImage = document.createElement('img');
       closeImage.src = closeIcon;
+      closeImage.alt = '';
       closeButton.appendChild(closeImage);
-      closeButton.addEventListener('click', () => panel.hide());
+      closeButton.addEventListener('click', closeFocusPanel);
       header.append(title, closeButton);
       const body = document.createElement('div');
       body.className = 'charity-panel-body';
@@ -1251,7 +1410,7 @@ async function openFocusPanel() {
       for (const type of ['keydown', 'keyup', 'keypress']) {
         focusSearch.addEventListener(type, e => {
           e.stopPropagation();
-          if (type === 'keydown' && e.key === 'Escape') panel.hide();
+          if (type === 'keydown' && e.key === 'Escape') closeFocusPanel();
         });
       }
       focusList = document.createElement('div');
@@ -1262,11 +1421,13 @@ async function openFocusPanel() {
     }
   }
   focusSearch.value = '';
+  boardCache = null;
   renderFocusList();
   focusPanel.show();
   document.body.appendChild(focusPanel.host);
   centerNotice(focusPanel);
   focusSearch.focus();
+  if (!focusProgressTimer) focusProgressTimer = setInterval(updateFocusProgress, 2500);
 }
 
 // Small top-center messages: loading spinner, off-palette alert, load failure.
