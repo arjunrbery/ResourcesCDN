@@ -4,7 +4,7 @@
 // @description The most widely used overlay system on r/place.
 // @icon        https://raw.githubusercontent.com/PlaceCharity/Charity/main/app/userscript/assets/icon.png
 // @icon64      https://raw.githubusercontent.com/PlaceCharity/Charity/main/app/userscript/assets/icon64.png
-// @version     0.3.4
+// @version     0.3.5
 // @author      Mikarific, Nagol12344, Big Pickle, Iceman Free, arb_dev
 // @updateURL   https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.user.js
 // @downloadURL https://raw.githubusercontent.com/arjunrbery/ResourcesCDN/refs/heads/master/tampermonkey/Ludwigcharity.user.js
@@ -183,7 +183,10 @@ async function findTemplate() {
 async function init$6() {
   await findTemplate();
   templateTree.set(getUniqueString(jsonTemplate), new Map());
-  loadTemplateFromURL(jsonTemplate, templateTree.get(jsonTemplate));
+  templateLoadPromise = loadTemplateFromURL(jsonTemplate, templateTree.get(jsonTemplate)).catch(e => {
+    templateLoadFailed = true;
+    console.error(e);
+  });
 }
 async function loadTemplateFromURL(jsonTemplate, templateTree, parentName = 'Unknown') {
   if (!isValidURL(jsonTemplate)) return;
@@ -199,7 +202,7 @@ async function loadTemplateFromURL(jsonTemplate, templateTree, parentName = 'Unk
     });
     json = JSON.parse(response.responseText);
   } catch (e) {
-    // TODO: Failed to load toast.
+    templateLoadFailed = true;
     return;
   }
   if (json) {
@@ -828,7 +831,7 @@ let colorMode = 'manual';
 let outlineEnabled = true;
 // Pulse: fades the template layer in and out. Animates the container so hiding the overlay still works.
 const pulseStyle = document.createElement('style');
-pulseStyle.textContent = '@keyframes charity-pulse{0%,100%{opacity:1}50%{opacity:.2}}.charity-overlay-container.charity-pulse{animation:charity-pulse 1.4s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.charity-overlay-container.charity-pulse{animation:none}}.charity-focus-panel{cursor:default!important;width:420px!important}.charity-focus-list{display:flex!important;flex-direction:column!important;gap:8px!important;max-height:45vh!important;overflow-y:auto!important;width:100%!important;padding:0 0 18px!important}.charity-focus-panel .charity-setting-text{margin:8px 0 12px!important}';
+pulseStyle.textContent = '@keyframes charity-pulse{0%,100%{opacity:1}50%{opacity:.2}}.charity-overlay-container.charity-pulse{animation:charity-pulse 1.4s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.charity-overlay-container.charity-pulse{animation:none}}.charity-focus-panel{cursor:default!important;width:420px!important}.charity-focus-list{display:flex!important;flex-direction:column!important;gap:8px!important;max-height:45vh!important;overflow-y:auto!important;width:100%!important;padding:0 0 18px!important}.charity-focus-panel .charity-setting-text{margin:8px 0 12px!important}.charity-toast{position:fixed;top:72px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:10px;padding:10px 14px;background:#fff;color:#000;border:3px solid #000;box-shadow:6px 6px 0 rgba(0,0,0,.75);font:600 16px/22px ui-sans-serif,system-ui,sans-serif;max-width:90vw}.charity-toast-swatch{width:22px;height:22px;border:2px solid #000;flex:none}.charity-toast-close{border:2px solid #000;background:#d4d7d9;font:600 14px/1 ui-sans-serif,system-ui,sans-serif;padding:3px 8px;cursor:pointer}.charity-spinner{width:18px;height:18px;border:3px solid #000;border-top-color:transparent;border-radius:50%;flex:none;animation:charity-spin .8s linear infinite}@keyframes charity-spin{to{transform:rotate(360deg)}}';
 function setPulse(on) {
   if (!pulseStyle.isConnected) document.head.appendChild(pulseStyle);
   canvasContainer.classList.toggle('charity-pulse', on);
@@ -867,19 +870,25 @@ function getTemplateColorAt(x, y) {
   }
   return null;
 }
-function selectPaletteColor(color) {
+function handleSelectedColor(color) {
   let best = null;
-  let bestDistance = 3 * 16 * 16; // ignore colors that are not close to any palette entry
+  let bestDistance = 3 * 16 * 16; // a palette color within this distance counts as the same color
+  let known = 0;
   for (const input of document.querySelectorAll('div.fixed.bottom-2 input[type="radio"][name="color"]')) {
     const rgb = (input.style.backgroundColor.match(/\d+/g) || []).map(Number);
-    if (rgb.length < 3 || input.disabled) continue;
+    if (rgb.length < 3) continue;
+    known++;
     const distance = (rgb[0] - color[0]) ** 2 + (rgb[1] - color[1]) ** 2 + (rgb[2] - color[2]) ** 2;
     if (distance <= bestDistance) {
       best = input;
       bestDistance = distance;
     }
   }
-  if (best && !best.checked) best.click();
+  if (best) {
+    if (colorMode === 'auto' && !best.disabled && !best.checked) best.click();
+  } else if (known > 0) {
+    showOffPaletteAlert(color);
+  }
 }
 function initAutoColor() {
   let start = null;
@@ -892,7 +901,6 @@ function initAutoColor() {
     if (!e.isTrusted) return;
     const from = start;
     start = null;
-    if (colorMode !== 'auto') return;
     if (!from || Math.hypot(e.clientX - from.x, e.clientY - from.y) > 5) return; // drag = pan
     if (canvas.style.opacity === '0%' || canvas.style.display === 'none') return; // overlay hidden
     const board = document.querySelector('[data-zoom-content] canvas');
@@ -904,7 +912,7 @@ function initAutoColor() {
     const y = Math.floor((e.clientY - rect.top) / rect.height * board.height);
     if (x < 0 || y < 0 || x >= board.width || y >= board.height) return;
     const color = getTemplateColorAt(x, y);
-    if (color) selectPaletteColor(color);
+    if (color) handleSelectedColor(color);
   }, true);
 }
 
@@ -1261,6 +1269,70 @@ async function openFocusPanel() {
   focusSearch.focus();
 }
 
+// Small top-center messages: loading spinner, off-palette alert, load failure.
+let toastEl = null;
+let toastTimer = 0;
+let templateLoadPromise = null;
+let templateLoadFailed = false;
+function hideToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = 0;
+  }
+  if (toastEl) {
+    toastEl.remove();
+    toastEl = null;
+  }
+}
+function showToast(parts, autoHideMs) {
+  if (!pulseStyle.isConnected) document.head.appendChild(pulseStyle);
+  hideToast();
+  const el = document.createElement('div');
+  el.className = 'charity-toast';
+  for (const part of parts) el.appendChild(part);
+  document.body.appendChild(el);
+  toastEl = el;
+  if (autoHideMs) toastTimer = setTimeout(hideToast, autoHideMs);
+  return el;
+}
+function toastText(text) {
+  const span = document.createElement('span');
+  span.textContent = text;
+  return span;
+}
+function toastClose() {
+  const button = document.createElement('button');
+  button.className = 'charity-toast-close';
+  button.textContent = 'x';
+  button.setAttribute('aria-label', 'Dismiss');
+  button.addEventListener('click', hideToast);
+  return button;
+}
+function showOffPaletteAlert(color) {
+  const swatch = document.createElement('div');
+  swatch.className = 'charity-toast-swatch';
+  swatch.style.backgroundColor = `rgb(${color.join(',')})`;
+  const hex = '#' + color.map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+  showToast([swatch, toastText(`Color ${hex} is not in the palette`), toastClose()], 7000);
+}
+// Shows a spinner from the moment a template link is detected until the template has been drawn.
+async function watchTemplateLoading() {
+  const spinner = document.createElement('div');
+  spinner.className = 'charity-spinner';
+  const el = showToast([spinner, toastText('Loading template...')], 0);
+  const deadline = Date.now() + 120000;
+  while (!templateLoadPromise && Date.now() < deadline) await sleep(200);
+  let timedOut = !templateLoadPromise;
+  if (templateLoadPromise) {
+    timedOut = (await Promise.race([templateLoadPromise.then(() => false), sleep(Math.max(0, deadline - Date.now())).then(() => true)])) === true;
+  }
+  if (!timedOut && !templateLoadFailed) {
+    await nextFrame();
+    await nextFrame();
+  }
+  if (toastEl === el) hideToast();
+  if (timedOut || templateLoadFailed) showToast([toastText('Template failed to load'), toastClose()], 8000);
+}
 var _tmpl$$3 = /*#__PURE__*/web.template(`<div class=charity-panel-body><div class=charity-panel-body-setting-header><h2>Show Overlay</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Increase Dot Size</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Decrease Dot Size</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Contact Info</h2><button class=charity-setting-keybind></button></div><div class=charity-panel-body-setting-header><h2>Open Settings</h2><button class=charity-setting-keybind>`);
 const [changingKeybind, setChangingKeybind] = solidJs.createSignal('');
 let showOverlayKeybind;
@@ -2404,6 +2476,7 @@ async function startApp() {
     GM.deleteValue('canvasFound');
     GM.setValue('jsonTemplate', (_utils$findJSONTempla = findJSONTemplateInURL(window.location)) != null ? _utils$findJSONTempla : '');
   }
+  if (!windowIsEmbedded() && findJSONTemplateInURL(window.location)) void watchTemplateLoading();
   init$2();
   initAutoColor();
   await init$5();
@@ -2426,8 +2499,9 @@ function checkPage() {
     }
     // No ?charity= (or #charity=) parameter: tell the user instead of silently showing nothing.
     if (!windowIsEmbedded() && !findJSONTemplateInURL(window.location)) void showNoTemplateNotice();
-  } else if (!onPlace && wasOnPlace && noticePanel) {
-    noticePanel.hide();
+  } else if (!onPlace && wasOnPlace) {
+    if (noticePanel) noticePanel.hide();
+    hideToast();
   }
   wasOnPlace = onPlace;
 }
